@@ -24,7 +24,7 @@ Also tagged with the commit sha. Both are `linux/amd64,linux/arm64`.
 | `GARAGE_ADMIN_URL`          | homelab_facts | no       | absent = bucket section `unavailable`        |
 | `GARAGE_ADMIN_TOKEN`        | homelab_facts | no       | as above; scope to `ListBuckets,GetBucketInfo` |
 | `SEMANTIC_REGISTRY_VERSION` | semantic      | no       | stamped onto every answer                    |
-| `MCP_TOOL_DEADLINE_SECONDS` | facts, semantic | no     | per-call deadline, default 60; opencode and utils disable it |
+| `MCP_TOOL_DEADLINE_SECONDS` | homelab_facts | no       | per-call deadline, default 60; other servers keep their own bounds |
 | `PROMETHEUS_TIMEOUT_SECONDS` | homelab_facts | no      | default 20                                   |
 | `LOKI_TIMEOUT_SECONDS`      | homelab_facts | no       | default 20                                   |
 | `GARAGE_TIMEOUT_SECONDS`    | homelab_facts | no       | default 10                                   |

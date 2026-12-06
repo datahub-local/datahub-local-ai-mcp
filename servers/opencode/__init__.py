@@ -15,9 +15,6 @@ from . import tools
 
 
 def register(registry: Registry) -> None:
-    # `run_task` waits up to 300s by design, and its own wait is the bound; a
-    # 60s server deadline would cut a legitimate turn.
-    registry.deadline = 0
     registry.add(
         "run_task",
         tools.RUN_TASK_DESCRIPTION,

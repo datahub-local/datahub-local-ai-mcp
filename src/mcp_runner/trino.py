@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import config, deadline
+from . import config
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +119,7 @@ class Trino:
         reads only the first response gets an empty result for a good query.
         """
         rows: list[list] = []
-        with httpx.Client(timeout=deadline.timeout(self.timeout)) as client:
+        with httpx.Client(timeout=self.timeout) as client:
             try:
                 response = client.post(
                     f"{self.url}/v1/statement", content=body.encode(), headers=headers
@@ -139,8 +139,6 @@ class Trino:
                     response.raise_for_status()
                     payload = response.json()
             except httpx.HTTPError as exc:
-                if deadline.expired():
-                    raise deadline.DeadlineExceeded(deadline.message()) from exc
                 raise TrinoError(f"Trino at {self.url} did not answer: {exc}") from exc
 
     def columns(self, catalog: str, schema: str) -> dict[str, dict[str, str | None]]:

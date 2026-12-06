@@ -10,6 +10,7 @@ tools for following up. The win is budget reallocation. See ../../README.md.
 
 from __future__ import annotations
 
+from mcp_runner.config import tool_deadline
 from mcp_runner.server import Registry
 
 from .tools import (
@@ -28,6 +29,9 @@ from .tools import (
 
 
 def register(registry: Registry) -> None:
+    # The fan-out is bounded below the bridge so an abandoned call stops; the
+    # other servers keep their own tool-level bounds instead.
+    registry.deadline = tool_deadline()
     registry.add(
         "alerts_snapshot",
         alerts.DESCRIPTION,

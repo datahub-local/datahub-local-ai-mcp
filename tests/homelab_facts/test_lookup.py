@@ -260,10 +260,15 @@ class TestTheFanOutIsConcurrent:
             deadline.clear()
 
     def test_a_concurrent_fan_out_returns_the_same_order(self):
+        import threading
+
         from homelab_facts.tools import lookup
+
+        barrier = threading.Barrier(2, timeout=2)
 
         class Kube:
             def list(self, api_version, kind, **kwargs):
+                barrier.wait()
                 return [
                     {
                         "metadata": {

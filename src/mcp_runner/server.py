@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, deadline
+from . import deadline
 from .budget import DEFAULT_BUDGET_BYTES, clamp
 from .render import ascii_only
 
@@ -59,9 +59,9 @@ class Registry:
     # a test from having to name itself.
     name: str = "mcp-server"
     tools: dict[str, Tool] = field(default_factory=dict)
-    # A per-call bound below the bridge's. Zero disables it for a server whose
-    # tools are long by design; `MCP_TOOL_DEADLINE_SECONDS` sets the default.
-    deadline: float = field(default_factory=config.tool_deadline)
+    # Off unless a server opts in: long-by-design tools (`run_task`, a 120s
+    # fetch) must not inherit a bound meant for the Kubernetes fan-out.
+    deadline: float = 0
 
     def add(
         self,
@@ -246,9 +246,10 @@ def build_app(registry: Registry) -> Callable:
 
 async def _dispatch_one(registry: Registry, message: dict[str, Any]) -> dict[str, Any] | None:
     """Protocol methods answer on the loop; only tools/call takes a worker."""
-    if message.get("method") in _TOOL_METHODS and message.get("id") is not None:
+    if message.get("method") in _TOOL_METHODS:
         # The arrival time, not the worker's start, is what the deadline counts
-        # from; otherwise a queued call gets a second full budget.
+        # from; otherwise a queued call gets a second full budget. A notification
+        # also takes the worker, so no tools/call shape can block the loop.
         return await _off_loop(handle_rpc, registry, message, time.monotonic())
     return handle_rpc(registry, message)
 
