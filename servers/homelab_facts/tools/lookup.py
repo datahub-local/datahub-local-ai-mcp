@@ -56,10 +56,10 @@ _KINDS: tuple[tuple[str, str], ...] = (
     ("v1", "Pod"),
 )
 
-# A shared cap, not one pool per call: the 13 lists are independent reads, but
-# the API server should not see every caller's fan-out at once. Two full
-# fan-outs must overlap, or two agents asking at once take twice as long as one.
-_LIST_EXECUTOR = ThreadPoolExecutor(max_workers=2 * len(_KINDS), thread_name_prefix="kube-list")
+# Two at a time per call. A full list of Pods, Jobs or Services is large enough
+# that 13 in flight OOMKilled the 256Mi pod (2026-12-06); two per call plus two
+# tool workers caps the process at four, and two calls still overlap.
+_FANOUT_WORKERS = 2
 
 
 def _tokens(term: str) -> list[str]:
@@ -192,35 +192,37 @@ def resolve(
     # each list runs under a copy of this call's context or it would never see
     # the deadline and the worker could outlive it.
     context = contextvars.copy_context()
-    futures = [
-        _LIST_EXECUTOR.submit(context.copy().run, _list_kind, client, api_version, kind)
-        for api_version, kind in kinds
-    ]
-    for (api_version, kind), future in zip(kinds, futures):
-        objects, forbidden, error = future.result()
-        if forbidden:
-            unreadable.append(kind)
-            continue
-        if error:
-            errors.append(error)
-            continue
-        for obj in objects:
-            metadata = obj.get("metadata") or {}
-            name = metadata.get("name") or ""
-            namespace = metadata.get("namespace") or "-"
-            how = _matches(name, namespace, term, tokens)
-            if how:
-                matches.append(
-                    Match(
-                        api_version=api_version,
-                        kind=kind,
-                        namespace=namespace,
-                        name=name,
-                        how=how,
-                        created=metadata.get("creationTimestamp") or "",
-                        obj=obj,
+    workers = min(_FANOUT_WORKERS, len(kinds))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kube-list") as pool:
+        futures = [
+            pool.submit(context.copy().run, _list_kind, client, api_version, kind)
+            for api_version, kind in kinds
+        ]
+        for (api_version, kind), future in zip(kinds, futures):
+            objects, forbidden, error = future.result()
+            if forbidden:
+                unreadable.append(kind)
+                continue
+            if error:
+                errors.append(error)
+                continue
+            for obj in objects:
+                metadata = obj.get("metadata") or {}
+                name = metadata.get("name") or ""
+                namespace = metadata.get("namespace") or "-"
+                how = _matches(name, namespace, term, tokens)
+                if how:
+                    matches.append(
+                        Match(
+                            api_version=api_version,
+                            kind=kind,
+                            namespace=namespace,
+                            name=name,
+                            how=how,
+                            created=metadata.get("creationTimestamp") or "",
+                            obj=obj,
+                        )
                     )
-                )
 
     # Two stable passes rather than one inverted key: newest first, then by how
     # strongly the name matched and how close to an owner the kind is.

@@ -179,19 +179,26 @@ class TestTwoSearchesAtOnce:
     def test_two_simultaneous_searches_overlap(self, monkeypatch):
         """Two agents asking at once must not serialize behind each other.
 
-        Both searches need all 26 list calls in flight for the barrier to pass;
-        a pool smaller than two full fan-outs would deadlock here.
+        The first wave must have two lists from each search in flight at once;
+        a single worker, or one worker per search, never reaches the gate.
         """
         import threading
 
         from homelab_facts import settings
         from homelab_facts.tools import lookup
 
-        barrier = threading.Barrier(2 * len(lookup._KINDS), timeout=5)
+        lock = threading.Lock()
+        started = 0
+        overlap = threading.Event()
 
         class Kube:
             def list(self, api_version, kind, **kwargs):
-                barrier.wait()
+                nonlocal started
+                with lock:
+                    started += 1
+                    if started == 2 * lookup._FANOUT_WORKERS:
+                        overlap.set()
+                overlap.wait(timeout=5)
                 return []
 
         monkeypatch.setattr(settings, "kube", lambda: Kube())
@@ -206,6 +213,7 @@ class TestTwoSearchesAtOnce:
         for thread in threads:
             thread.join(timeout=10)
 
+        assert overlap.is_set(), "the two searches never had lists in flight together"
         assert not [thread for thread in threads if thread.is_alive()]
         assert len(results) == 2
 
@@ -235,7 +243,7 @@ class TestTheFanOutIsConcurrent:
 
         kinds = (("v1", "A"), ("v1", "B"), ("v1", "C"), ("v1", "D"))
         lookup.resolve(Kube(), "nothing", kinds)
-        assert peak > 1
+        assert 1 < peak <= lookup._FANOUT_WORKERS
 
     def test_the_fan_out_inherits_the_call_deadline(self):
         # The deadline is a contextvar; a pool that drops it would let these

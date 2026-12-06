@@ -36,9 +36,10 @@ _TOOL_METHODS = frozenset({"tools/call", "call_tool"})
 # call in flight (measured 2026-10-30). More than one worker is safe for the
 # snapshot directory: each diff-based tool owns a key (`alerts`, `argocd_drift`,
 # `volume_fill`), and `Snapshots.save` writes tempfile + `os.replace`, so two
-# writers of one key are last-write-wins rather than corruption. The 13-kind
-# fan-out runs on its own bounded pool; this one only bounds tool calls.
-_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-tool")
+# writers of one key are last-write-wins rather than corruption. Two workers are
+# enough for two agents asking at once; more multiply the lists in flight, and
+# the 256Mi pod limit was OOMKilled at 13 concurrent full lists (2026-12-06).
+_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mcp-tool")
 
 
 @dataclass
