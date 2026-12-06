@@ -188,15 +188,20 @@ class TestTwoSearchesAtOnce:
         from homelab_facts.tools import lookup
 
         lock = threading.Lock()
-        counts = {}
+        clients = []
         overlap = threading.Event()
 
         class Kube:
+            def __init__(self):
+                self.started = 0
+                with lock:
+                    clients.append(self)
+
             def list(self, api_version, kind, **kwargs):
                 with lock:
-                    counts[id(self)] = counts.get(id(self), 0) + 1
-                    if len(counts) >= 2 and all(
-                        count >= lookup._FANOUT_WORKERS for count in counts.values()
+                    self.started += 1
+                    if len(clients) >= 2 and all(
+                        client.started >= lookup._FANOUT_WORKERS for client in clients
                     ):
                         overlap.set()
                 overlap.wait(timeout=5)
@@ -267,6 +272,34 @@ class TestTheFanOutIsConcurrent:
                 lookup.resolve(Kube(), "nothing", (("v1", "A"), ("v1", "B")))
         finally:
             deadline.clear()
+
+    def test_errors_are_returned_in_kind_order_not_completion_order(self):
+        import threading
+
+        from homelab_facts.tools import lookup
+
+        from mcp_runner import kube
+
+        b_done = threading.Event()
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                if kind == "A":
+                    assert b_done.wait(timeout=2)
+                    raise kube.KubeError("a failed")
+                b_done.set()
+                raise kube.KubeError("b failed")
+
+        _, unreadable, errors = lookup.resolve(
+            Kube(), "x", (("v1", "A"), ("v1", "B"))
+        )
+        assert errors == ["A: ERROR - a failed", "B: ERROR - b failed"]
+        assert not unreadable
+
+    def test_no_kinds_is_an_empty_result_not_an_executor_error(self):
+        from homelab_facts.tools import lookup
+
+        assert lookup.resolve(object(), "x", ()) == ([], [], [])
 
     def test_a_later_kind_is_processed_while_an_early_kind_is_slow(self, monkeypatch):
         """A completed list must not stay in a future behind a slow first kind."""

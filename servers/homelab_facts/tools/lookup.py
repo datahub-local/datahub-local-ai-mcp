@@ -56,9 +56,10 @@ _KINDS: tuple[tuple[str, str], ...] = (
     ("v1", "Pod"),
 )
 
-# Two at a time per call, and each result is consumed as it lands. A full list
-# of Pods, Jobs or Services is large enough that 13 in flight OOMKilled the
-# 256Mi pod (2026-12-06); two per call still lets two searches overlap.
+# Two requests in flight per call; a completed result waits only until the
+# matcher takes it. A full list of Pods, Jobs or Services is large enough that 13
+# in flight OOMKilled the 256Mi pod (2026-12-06); two per call still lets two
+# searches overlap.
 _FANOUT_WORKERS = 2
 
 
@@ -183,6 +184,8 @@ def resolve(
     separately because a kind this server may not list is a blind spot, never an
     absence.
     """
+    if not kinds:
+        return [], [], []
     tokens = _tokens(term)
     matches: list[Match] = []
     unreadable: list[str] = []
