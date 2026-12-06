@@ -69,7 +69,7 @@ servers this repository owns; the personas that mount them state the same value 
 | `firecrawl` | Firecrawl API default | 60 | 300 | readiness `/health` 5s; liveness `/health` 15s |
 | `n8n` | none | not catalogued | 60 | readiness `/health` 10s; liveness `/health` 15s |
 | `opencode` | 20 per HTTP call; 300 per `run_task` wait | 600 | 900 | readiness `/healthz` 10s; liveness `/healthz` 30s |
-| `homelab-facts` | 60 per call; Kubernetes lists via a bounded pool; Prometheus 20, Loki 20, Garage 10 | 70 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
+| `homelab-facts` | 60 per call; Kubernetes lists fan out concurrently; Prometheus 20, Loki 20, Garage 10 | 70 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
 | `semantic` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `semantic-finance` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `utils` | fetch 120 | 130 | not registered | as `homelab-facts` |
