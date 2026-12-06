@@ -74,7 +74,7 @@ servers this repository owns; the personas that mount them state the same value 
 | `semantic-finance` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `utils` | fetch 120 | 130 | not registered | as `homelab-facts` |
 
-`homelab-facts` is 90, not 60. Its name-resolving tools list up to thirteen kinds
+`homelab-facts` was 90, not 60. Its name-resolving tools list up to thirteen kinds
 from the Kubernetes API; measured on 2026-11-14 at a 180s client ceiling,
 `find_object` was 35.6s p50 and 40.7s max, `logs` 33.4 and 52.3, `why_failed` 42.8
 and 60.2 over 22 calls. The 20s Prometheus and Loki ceilings do not bind those
@@ -86,12 +86,13 @@ measured 64.9s. 90s covered that p-max with 29.8s of headroom.
 Those measurements are from before the executor and fan-out changed. The server
 now answers `initialize`, `ping` and `tools/list` on the event loop, runs
 `tools/call` on a small pool, issues the thirteen lists concurrently, and stops
-any call at `MCP_TOOL_DEADLINE_SECONDS` (60). The live rerun on 2026-12-06
-measured `find_object` p50 17.8s / max 20.3s, `logs` 19.8 / 23.7, `why_failed`
-22.4 / 24.5, and `ping` 33ms while a tool was in flight. The p-max is 24.5s, so
-the bridge is 70: 45s above the p-max and 10s above the 60s server deadline. The
-pod's memory limit is 512Mi rather than 256Mi: the full 13-list fan-out reached
-187Mi and was OOMKilled at 256Mi on 2026-12-06.
+any call at `MCP_TOOL_DEADLINE_SECONDS` (60). The live rerun on 2026-12-06, on
+the 13-list image with the 512Mi limit, measured `find_object` p50 17.8s / max
+20.3s, `logs` 19.8 / 23.7, `why_failed` 22.4 / 24.5, and `ping` 33ms while a tool
+was in flight. The p-max is 24.5s, so the bridge is 70: 45.5s above the p-max and
+10s above the 60s server deadline. The pod's memory limit is 512Mi rather than
+256Mi: the full 13-list fan-out climbed past 256Mi (last sample 187Mi) and was
+OOMKilled on 2026-12-06.
 
 `controller default` is the Sympozium controller's probe on a managed stdio
 `MCPServer`, read from the live Deployments on 2026-11-11: liveness `/healthz`
