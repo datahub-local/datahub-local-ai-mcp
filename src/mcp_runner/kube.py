@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any
+
+from . import deadline
 
 logger = logging.getLogger(__name__)
 
@@ -41,30 +44,37 @@ class Kube:
 
     def __init__(self) -> None:
         self._client = None
+        # Discovery mutates a shared cache and is not thread-safe. The fan-out
+        # now lists several kinds at once, so construction and resource lookup
+        # are serialized; the HTTP request itself runs outside the lock.
+        self._lock = threading.RLock()
 
     def _dynamic(self):
         if self._client is not None:
             return self._client
-        try:
-            from kubernetes import client
-            from kubernetes import config as kube_config
-            from kubernetes.dynamic import DynamicClient
-        except ImportError as exc:  # pragma: no cover - dependency is declared
-            raise KubeError(f"kubernetes client unavailable: {exc}") from exc
-
-        # In-cluster first, then a local kubeconfig, so the same code runs in a pod
-        # and against the cluster from a laptop. The client raises a wide range of
-        # unrelated types for "no credentials", so both arms are deliberately broad.
-        try:
-            kube_config.load_incluster_config()
-        except Exception:  # noqa: BLE001 - not in a pod; fall back to a kubeconfig
+        with self._lock:
+            if self._client is not None:
+                return self._client
             try:
-                kube_config.load_kube_config()
-            except Exception as exc:
-                raise KubeError(f"no usable Kubernetes credentials: {exc}") from exc
+                from kubernetes import client
+                from kubernetes import config as kube_config
+                from kubernetes.dynamic import DynamicClient
+            except ImportError as exc:  # pragma: no cover - dependency is declared
+                raise KubeError(f"kubernetes client unavailable: {exc}") from exc
 
-        self._client = DynamicClient(client.ApiClient())
-        return self._client
+            # In-cluster first, then a local kubeconfig, so the same code runs in a pod
+            # and against the cluster from a laptop. The client raises a wide range of
+            # unrelated types for "no credentials", so both arms are deliberately broad.
+            try:
+                kube_config.load_incluster_config()
+            except Exception:  # noqa: BLE001 - not in a pod; fall back to a kubeconfig
+                try:
+                    kube_config.load_kube_config()
+                except Exception as exc:
+                    raise KubeError(f"no usable Kubernetes credentials: {exc}") from exc
+
+            self._client = DynamicClient(client.ApiClient())
+            return self._client
 
     def node_names(self) -> list[str]:
         """The authoritative node inventory.
@@ -118,6 +128,9 @@ class Kube:
             kwargs["container"] = container
         if previous:
             kwargs["previous"] = True
+        timeout = deadline.timeout(None)
+        if timeout is not None:
+            kwargs["_request_timeout"] = timeout
         try:
             # `_preload_content=False` and decode here, deliberately. With the
             # default the client deserializes a `str`-typed response by calling
@@ -129,6 +142,8 @@ class Kube:
             )
             return (response.data or b"").decode("utf-8", errors="replace")
         except Exception as exc:
+            if deadline.expired():
+                raise deadline.DeadlineExceeded(deadline.message()) from exc
             if _is_forbidden(exc):
                 logger.warning("reading logs of %s/%s forbidden: %s", namespace, pod, exc)
                 raise KubeForbidden(f"not permitted to read logs of {namespace}/{pod}") from exc
@@ -149,8 +164,13 @@ class Kube:
         uninstalled - and the caller renders that as `unavailable`.
         """
         try:
-            resource = self._dynamic().resources.get(api_version=api_version, kind=kind)
-        except Exception as exc:  # noqa: BLE001 - an absent CRD degrades, never raises
+            with self._lock:
+                resource = self._dynamic().resources.get(api_version=api_version, kind=kind)
+        except deadline.DeadlineExceeded:
+            raise
+        except Exception as exc:
+            if deadline.expired():
+                raise deadline.DeadlineExceeded(deadline.message()) from exc
             logger.warning("no such resource %s/%s: %s", api_version, kind, exc)
             return []
         kwargs: dict[str, Any] = {}
@@ -158,9 +178,16 @@ class Kube:
             kwargs["namespace"] = namespace
         if field_selector:
             kwargs["field_selector"] = field_selector
+        timeout = deadline.timeout(None)
+        if timeout is not None:
+            kwargs["_request_timeout"] = timeout
         try:
             response = resource.get(**kwargs)
+        except deadline.DeadlineExceeded:
+            raise
         except Exception as exc:
+            if deadline.expired():
+                raise deadline.DeadlineExceeded(deadline.message()) from exc
             if _is_forbidden(exc):
                 logger.warning("listing %s/%s forbidden: %s", api_version, kind, exc)
                 raise KubeForbidden(f"not permitted to list {kind}") from exc

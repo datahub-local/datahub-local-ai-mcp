@@ -23,6 +23,9 @@ from .tools import temp
 
 
 def register(registry: Registry) -> None:
+    # A rendered asset can take up to the 120s fetch timeout; that fetch is the
+    # tool's own bound, so the per-call deadline is off here.
+    registry.deadline = 0
     registry.add(
         "temp_store",
         temp.STORE_DESCRIPTION,

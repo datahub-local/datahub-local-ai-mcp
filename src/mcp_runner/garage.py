@@ -29,7 +29,7 @@ import logging
 
 import httpx
 
-from . import config
+from . import config, deadline
 
 logger = logging.getLogger(__name__)
 
@@ -66,16 +66,19 @@ class Garage:
             raise GarageUnconfigured("no GARAGE_ADMIN_TOKEN is set")
         if not self.url:
             raise GarageUnconfigured("no GARAGE_ADMIN_URL is set")
+        timeout = deadline.timeout(self.timeout)
         try:
             response = httpx.get(
                 f"{self.url}{path}",
                 params=params or {},
                 headers={"Authorization": f"Bearer {self.token}"},
-                timeout=self.timeout,
+                timeout=timeout,
             )
             response.raise_for_status()
             return response.json()
         except (httpx.HTTPError, ValueError) as exc:
+            if deadline.expired():
+                raise deadline.DeadlineExceeded(deadline.message()) from exc
             # The token itself never reaches the message: a 401 body can echo the
             # Authorization header back, and this string is rendered into a report.
             raise GarageError(f"{path} failed: {type(exc).__name__}") from exc

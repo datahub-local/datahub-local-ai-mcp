@@ -24,6 +24,7 @@ Also tagged with the commit sha. Both are `linux/amd64,linux/arm64`.
 | `GARAGE_ADMIN_URL`          | homelab_facts | no       | absent = bucket section `unavailable`        |
 | `GARAGE_ADMIN_TOKEN`        | homelab_facts | no       | as above; scope to `ListBuckets,GetBucketInfo` |
 | `SEMANTIC_REGISTRY_VERSION` | semantic      | no       | stamped onto every answer                    |
+| `MCP_TOOL_DEADLINE_SECONDS` | facts, semantic | no     | per-call deadline, default 60; opencode and utils disable it |
 | `PROMETHEUS_TIMEOUT_SECONDS` | homelab_facts | no      | default 20                                   |
 | `LOKI_TIMEOUT_SECONDS`      | homelab_facts | no       | default 20                                   |
 | `GARAGE_TIMEOUT_SECONDS`    | homelab_facts | no       | default 10                                   |
@@ -68,7 +69,7 @@ servers this repository owns; the personas that mount them state the same value 
 | `firecrawl` | Firecrawl API default | 60 | 300 | readiness `/health` 5s; liveness `/health` 15s |
 | `n8n` | none | not catalogued | 60 | readiness `/health` 10s; liveness `/health` 15s |
 | `opencode` | 20 per HTTP call; 300 per `run_task` wait | 600 | 900 | readiness `/healthz` 10s; liveness `/healthz` 30s |
-| `homelab-facts` | Kubernetes lists unbounded; Prometheus 20, Loki 20, Garage 10 | 90 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
+| `homelab-facts` | 60 per call; Kubernetes lists via a bounded pool; Prometheus 20, Loki 20, Garage 10 | 90 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
 | `semantic` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `semantic-finance` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `utils` | fetch 120 | 130 | not registered | as `homelab-facts` |
@@ -78,10 +79,17 @@ from the Kubernetes API; measured on 2026-11-14 at a 180s client ceiling,
 `find_object` was 35.6s p50 and 40.7s max, `logs` 33.4 and 52.3, `why_failed` 42.8
 and 60.2 over 22 calls. The 20s Prometheus and Loki ceilings do not bind those
 calls: none of the three queries Prometheus, and Loki appears only on fallback,
-where `why_failed` on a Job reached 60.2s. The server also runs every JSON-RPC
-request on one worker, so a call the bridge abandons keeps the worker and a retry
-measured 64.9s. 90s covers the measured p-max with 29.8s of headroom; shortening
-the fan-out or widening the executor is a separate server change.
+where `why_failed` on a Job reached 60.2s. The server also ran every JSON-RPC
+request on one worker, so a call the bridge abandons kept the worker and a retry
+measured 64.9s. 90s covered that p-max with 29.8s of headroom.
+
+Those measurements are from before the executor and fan-out changed. The server
+now answers `initialize`, `ping` and `tools/list` on the event loop, runs
+`tools/call` on a small pool, issues the thirteen lists through a bounded pool,
+and stops any call at `MCP_TOOL_DEADLINE_SECONDS` (60) rather than waiting on the
+slowest list. The 90 stays until a live rerun measures the new p-max; the server
+deadline is the bound an abandoned call actually hits, so 90 is no longer what a
+worker is exposed to.
 
 `controller default` is the Sympozium controller's probe on a managed stdio
 `MCPServer`, read from the live Deployments on 2026-11-11: liveness `/healthz`
