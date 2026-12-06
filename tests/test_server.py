@@ -80,6 +80,24 @@ class TestToolBoundary:
         out = registry.call("probe", {"unexpected": 1})
         assert out.startswith("ERROR: bad arguments")
 
+    def test_a_call_that_waited_past_its_deadline_does_not_run(self):
+        # Queue wait counts: a call the bridge has already abandoned must not get
+        # a fresh budget when a worker finally reaches it.
+        import time
+
+        ran = False
+
+        def tool():
+            nonlocal ran
+            ran = True
+            return "ok"
+
+        registry = registry_with(tool)
+        registry.deadline = 0.1
+        out = registry.call("probe", {}, started=time.monotonic() - 1)
+        assert "server-side deadline" in out
+        assert ran is False
+
     def test_the_budget_is_enforced_at_the_boundary_too(self):
         # Belt and braces: a new tool that forgets to truncate cannot blow the
         # budget, because the registry clamps every result.
@@ -295,9 +313,61 @@ class TestTheLoopStaysFreeWhileAToolRuns:
         asyncio.run(scenario())
         assert threads["tool"] != threads["loop"]
 
-    def test_tool_calls_do_not_overlap(self):
-        # One worker, deliberately: the tools share the snapshot directory, and a
-        # pool would let two diff-based readings of the same key interleave.
+    def test_protocol_methods_answer_while_a_tool_is_still_running(self):
+        # A bridge that abandoned a call at its own timeout used to leave the one
+        # worker busy, so the next `initialize` and every `ping` queued behind it
+        # (measured 64.9s on 2026-11-14). Protocol methods never take that worker.
+        import asyncio
+        import json
+        import threading
+        import time
+
+        released = threading.Event()
+        started = threading.Event()
+
+        def blocking_tool():
+            started.set()
+            released.wait(timeout=5)
+            return "blocked tool done"
+
+        app = build_app(registry_with(blocking_tool))
+
+        async def scenario():
+            tool, tool_messages = self._request(app, "POST", "/", self._call())
+            running = asyncio.create_task(tool)
+            for _ in range(500):
+                await asyncio.sleep(0.01)
+                if started.is_set():
+                    break
+
+            waited = {}
+            for method in ("ping", "initialize", "tools/list"):
+                body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": method}).encode()
+                probe, probe_messages = self._request(app, "POST", "/", body)
+                issued = time.monotonic()
+                await asyncio.wait_for(probe, timeout=1.0)
+                waited[method] = time.monotonic() - issued
+                assert probe_messages[0]["status"] == 200
+
+            assert not released.is_set(), "a protocol method waited for the tool"
+            released.set()
+            await running
+            return waited, tool_messages
+
+        watchdog = threading.Timer(2.0, released.set)
+        watchdog.start()
+        try:
+            waited, tool_messages = asyncio.run(scenario())
+        finally:
+            watchdog.cancel()
+            released.set()
+
+        assert waited["ping"] < 0.25, f"ping waited {waited['ping']:.3f}s for the tool"
+        assert b"blocked tool done" in tool_messages[1]["body"]
+
+    def test_two_tool_calls_overlap(self):
+        # The fan-out is the slow part; two agents asking at once must not queue
+        # behind each other. Snapshot keys are per tool and written atomically.
         import asyncio
         import time
 
@@ -320,5 +390,42 @@ class TestTheLoopStaysFreeWhileAToolRuns:
             await asyncio.gather(first, second)
 
         asyncio.run(scenario())
-        assert peak == 1
+        assert peak >= 2
+
+    def test_a_call_stops_at_its_deadline_and_says_so(self):
+        # The bridge's timeout is not the server's: an abandoned call has to stop
+        # at the server's own deadline, and the caller must read that it did.
+        import asyncio
+        import json
+        import threading
+        import time
+
+        from mcp_runner import deadline
+
+        stopped = threading.Event()
+
+        def slow_tool():
+            try:
+                while True:
+                    deadline.check()
+                    time.sleep(0.005)
+            finally:
+                stopped.set()
+
+        registry = registry_with(slow_tool)
+        registry.deadline = 0.1
+        app = build_app(registry)
+
+        async def scenario():
+            post, messages = self._request(app, "POST", "/", self._call())
+            issued = time.monotonic()
+            await asyncio.wait_for(post, timeout=2.0)
+            return time.monotonic() - issued, messages
+
+        elapsed, messages = asyncio.run(scenario())
+        text = json.loads(messages[1]["body"])["result"]["content"][0]["text"]
+        assert elapsed < 0.5
+        assert "server-side deadline" in text
+        assert "ERROR: probe" in text
+        assert stopped.wait(1.0), "the handler kept running past its deadline"
 

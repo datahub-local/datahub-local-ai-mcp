@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from . import config
+from . import config, deadline
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +50,14 @@ class Prometheus:
     # -- transport -----------------------------------------------------------
 
     def _get(self, path: str, params: dict[str, str]) -> dict:
+        timeout = deadline.timeout(self.timeout)
         try:
-            response = httpx.get(f"{self.url}{path}", params=params, timeout=self.timeout)
+            response = httpx.get(f"{self.url}{path}", params=params, timeout=timeout)
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
+            if deadline.expired():
+                raise deadline.DeadlineExceeded(deadline.message()) from exc
             raise PrometheusError(f"{path} failed: {exc}") from exc
         if payload.get("status") != "success":
             raise PrometheusError(f"{path} returned status={payload.get('status')!r}")

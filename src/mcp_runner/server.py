@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import deadline
 from .budget import DEFAULT_BUDGET_BYTES, clamp
 from .render import ascii_only
 
@@ -24,15 +26,19 @@ logger = logging.getLogger(__name__)
 PROTOCOL_VERSION = "2025-06-18"
 
 _HEALTH_PATHS = frozenset({"/healthz", "/readyz", "/livez"})
+_TOOL_METHODS = frozenset({"tools/call", "call_tool"})
 
 # Every tool blocks on synchronous HTTP, so a call runs here rather than on the
 # event loop. Answering `/healthz` from the loop is what keeps a multi-minute
 # report from reading as a dead process: the probes used to time out for the
 # tool's whole duration, which dropped the pod out of its Service so callers
 # hung until their own deadline, and past the liveness threshold SIGKILLed the
-# call in flight (measured 2026-10-30). One worker, not a pool, because the tools
-# share the snapshot directory and today's serialization is what they assume.
-_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcp-tool")
+# call in flight (measured 2026-10-30). More than one worker is safe for the
+# snapshot directory: each diff-based tool owns a key (`alerts`, `argocd_drift`,
+# `volume_fill`), and `Snapshots.save` writes tempfile + `os.replace`, so two
+# writers of one key are last-write-wins rather than corruption. The 13-kind
+# fan-out runs on its own bounded pool; this one only bounds tool calls.
+_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-tool")
 
 
 @dataclass
@@ -53,6 +59,9 @@ class Registry:
     # a test from having to name itself.
     name: str = "mcp-server"
     tools: dict[str, Tool] = field(default_factory=dict)
+    # Off unless a server opts in: long-by-design tools (`run_task`, a 120s
+    # fetch) must not inherit a bound meant for the Kubernetes fan-out.
+    deadline: float = 0
 
     def add(
         self,
@@ -79,19 +88,38 @@ class Registry:
             for tool in sorted(self.tools.values(), key=lambda item: item.name)
         ]
 
-    def call(self, name: str, arguments: dict[str, Any]) -> str:
+    def call(
+        self, name: str, arguments: dict[str, Any], *, started: float | None = None
+    ) -> str:
         tool = self.tools.get(name)
         if tool is None:
             raise KeyError(name)
+        deadline.start(self.deadline, started)
         try:
-            result = tool.handler(**(arguments or {}))
-        except TypeError as exc:
-            # Returned as tool content, not a protocol error: an error response
-            # tends to end the run, where readable text lets the model retry.
-            return f"ERROR: bad arguments for {name}: {exc}"
-        except Exception as exc:
-            logger.exception("tool %s failed", name)
-            return f"ERROR: {name} failed: {exc}"
+            deadline.check()
+            try:
+                result = tool.handler(**(arguments or {}))
+            except deadline.DeadlineExceeded:
+                raise
+            except TypeError as exc:
+                if deadline.expired():
+                    raise deadline.DeadlineExceeded(deadline.message()) from exc
+                # Returned as tool content, not a protocol error: an error response
+                # tends to end the run, where readable text lets the model retry.
+                return f"ERROR: bad arguments for {name}: {exc}"
+            except Exception as exc:
+                # A backend timeout is how the deadline usually arrives; say what
+                # stopped the call rather than reporting a truncated answer.
+                if deadline.expired():
+                    raise deadline.DeadlineExceeded(deadline.message()) from exc
+                logger.exception("tool %s failed", name)
+                return f"ERROR: {name} failed: {exc}"
+            deadline.check()
+        except deadline.DeadlineExceeded as exc:
+            logger.warning("tool %s stopped at its deadline: %s", name, exc)
+            return f"ERROR: {name} {exc}"
+        finally:
+            deadline.clear()
         # Folded and clamped whatever the tool returned, so a new tool cannot
         # forget its budget.
         return clamp(ascii_only(result), tool.budget)
@@ -100,7 +128,9 @@ class Registry:
 # -- JSON-RPC ----------------------------------------------------------------
 
 
-def handle_rpc(registry: Registry, message: dict[str, Any]) -> dict[str, Any] | None:
+def handle_rpc(
+    registry: Registry, message: dict[str, Any], started: float | None = None
+) -> dict[str, Any] | None:
     """Handle one JSON-RPC message. ``None`` means notification — send no reply."""
     method = message.get("method")
     message_id = message.get("id")
@@ -132,7 +162,7 @@ def handle_rpc(registry: Registry, message: dict[str, Any]) -> dict[str, Any] | 
         if not name:
             return _error(message_id, -32602, "missing tool name")
         try:
-            text = registry.call(name, arguments)
+            text = registry.call(name, arguments, started=started)
         except KeyError:
             return _error(message_id, -32602, f"unknown tool {name!r}")
         # `isError` is deliberately unset: the text is the useful part, and a
@@ -195,14 +225,17 @@ def build_app(registry: Registry) -> Callable:
             return
 
         if isinstance(payload, list):
-            replies = await _off_loop(_dispatch_batch, registry, payload)
+            replies = await asyncio.gather(
+                *(_dispatch_one(registry, item) for item in payload)
+            )
+            replies = [reply for reply in replies if reply]
             if not replies:
                 await _respond(send, 202, b"", "application/json")
                 return
             await _send_rpc(send, headers, replies)
             return
 
-        reply = await _off_loop(handle_rpc, registry, payload)
+        reply = await _dispatch_one(registry, payload)
         if reply is None:
             await _respond(send, 202, b"", "application/json")
             return
@@ -211,12 +244,18 @@ def build_app(registry: Registry) -> Callable:
     return app
 
 
+async def _dispatch_one(registry: Registry, message: dict[str, Any]) -> dict[str, Any] | None:
+    """Protocol methods answer on the loop; only tools/call takes a worker."""
+    if message.get("method") in _TOOL_METHODS:
+        # The arrival time, not the worker's start, is what the deadline counts
+        # from; otherwise a queued call gets a second full budget. A notification
+        # also takes the worker, so no tools/call shape can block the loop.
+        return await _off_loop(handle_rpc, registry, message, time.monotonic())
+    return handle_rpc(registry, message)
+
+
 async def _off_loop(func: Callable, *args: Any) -> Any:
     return await asyncio.get_running_loop().run_in_executor(_TOOL_EXECUTOR, func, *args)
-
-
-def _dispatch_batch(registry: Registry, payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [reply for reply in (handle_rpc(registry, item) for item in payload) if reply]
 
 
 async def _read_body(receive) -> bytes:

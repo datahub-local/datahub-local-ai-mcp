@@ -15,10 +15,12 @@ substring, then every-word, over the kinds a question is ever about. See
 
 from __future__ import annotations
 
+import contextvars
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from mcp_runner import kube, render
+from mcp_runner import deadline, kube, render
 from mcp_runner.budget import truncate_lines
 from mcp_runner.config import tool_budget, tool_cap
 
@@ -53,6 +55,11 @@ _KINDS: tuple[tuple[str, str], ...] = (
     ("batch/v1", "Job"),
     ("v1", "Pod"),
 )
+
+# A shared cap, not one pool per call: the 13 lists are independent reads, but
+# the API server should not see every caller's fan-out at once. Two full
+# fan-outs must overlap, or two agents asking at once take twice as long as one.
+_LIST_EXECUTOR = ThreadPoolExecutor(max_workers=2 * len(_KINDS), thread_name_prefix="kube-list")
 
 
 def _tokens(term: str) -> list[str]:
@@ -153,6 +160,19 @@ class Match:
 _RANK = {"exact": 0, "contains": 1, "words": 2}
 
 
+def _list_kind(
+    client, api_version: str, kind: str
+) -> tuple[list[dict], str | None, str | None]:
+    """List one kind, carrying a forbidden or failed kind out for the caller."""
+    deadline.check()
+    try:
+        return client.list(api_version, kind), None, None
+    except kube.KubeForbidden:
+        return [], kind, None
+    except kube.KubeError as exc:
+        return [], None, f"{kind}: ERROR - {exc}"
+
+
 def resolve(
     client, term: str, kinds: tuple[tuple[str, str], ...] = _KINDS
 ) -> tuple[list[Match], list[str], list[str]]:
@@ -168,14 +188,21 @@ def resolve(
     unreadable: list[str] = []
     errors: list[str] = []
 
-    for api_version, kind in kinds:
-        try:
-            objects = client.list(api_version, kind)
-        except kube.KubeForbidden:
+    # The deadline is a contextvar, and a ThreadPoolExecutor does not copy it, so
+    # each list runs under a copy of this call's context or it would never see
+    # the deadline and the worker could outlive it.
+    context = contextvars.copy_context()
+    futures = [
+        _LIST_EXECUTOR.submit(context.copy().run, _list_kind, client, api_version, kind)
+        for api_version, kind in kinds
+    ]
+    for (api_version, kind), future in zip(kinds, futures):
+        objects, forbidden, error = future.result()
+        if forbidden:
             unreadable.append(kind)
             continue
-        except kube.KubeError as exc:
-            errors.append(f"{kind}: ERROR - {exc}")
+        if error:
+            errors.append(error)
             continue
         for obj in objects:
             metadata = obj.get("metadata") or {}

@@ -175,6 +175,116 @@ class TestAForbiddenKindIsNotASearchedKind:
         assert "NOT SEARCHED" in out
 
 
+class TestTwoSearchesAtOnce:
+    def test_two_simultaneous_searches_overlap(self, monkeypatch):
+        """Two agents asking at once must not serialize behind each other.
+
+        Both searches need all 26 list calls in flight for the barrier to pass;
+        a pool smaller than two full fan-outs would deadlock here.
+        """
+        import threading
+
+        from homelab_facts import settings
+        from homelab_facts.tools import lookup
+
+        barrier = threading.Barrier(2 * len(lookup._KINDS), timeout=5)
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                barrier.wait()
+                return []
+
+        monkeypatch.setattr(settings, "kube", lambda: Kube())
+        results = []
+
+        def search():
+            results.append(lookup.find_object("nothing-like-this"))
+
+        threads = [threading.Thread(target=search) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert not [thread for thread in threads if thread.is_alive()]
+        assert len(results) == 2
+
+
+class TestTheFanOutIsConcurrent:
+    def test_the_kinds_are_listed_at_the_same_time(self):
+        """Thirteen cluster-wide lists in series were the slow leg, not a backend."""
+        import threading
+        import time
+
+        from homelab_facts.tools import lookup
+
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                time.sleep(0.05)
+                with lock:
+                    active -= 1
+                return []
+
+        kinds = (("v1", "A"), ("v1", "B"), ("v1", "C"), ("v1", "D"))
+        lookup.resolve(Kube(), "nothing", kinds)
+        assert peak > 1
+
+    def test_the_fan_out_inherits_the_call_deadline(self):
+        # The deadline is a contextvar; a pool that drops it would let these
+        # lists run after the call was abandoned.
+        import time
+
+        from homelab_facts.tools import lookup
+
+        from mcp_runner import deadline
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                while True:
+                    deadline.check()
+                    time.sleep(0.005)
+
+        deadline.start(0.05)
+        try:
+            with pytest.raises(deadline.DeadlineExceeded):
+                lookup.resolve(Kube(), "nothing", (("v1", "A"), ("v1", "B")))
+        finally:
+            deadline.clear()
+
+    def test_a_concurrent_fan_out_returns_the_same_order(self):
+        import threading
+
+        from homelab_facts.tools import lookup
+
+        barrier = threading.Barrier(2, timeout=2)
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                barrier.wait()
+                return [
+                    {
+                        "metadata": {
+                            "name": f"grafana-{kind}",
+                            "namespace": "monitoring",
+                            "creationTimestamp": "2026-01-01T00:00:00+00:00",
+                        }
+                    }
+                ]
+
+        kinds = (("v1", "Service"), ("v1", "Pod"))
+        matches, unreadable, errors = lookup.resolve(Kube(), "grafana", kinds)
+        assert [match.kind for match in matches] == ["Service", "Pod"]
+        assert not unreadable and not errors
+
+
 class TestKubeListItself:
     def test_a_403_raises_rather_than_returning_empty(self, monkeypatch):
         from mcp_runner import kube
@@ -194,6 +304,29 @@ class TestKubeListItself:
         monkeypatch.setattr(client, "_dynamic", lambda: type("D", (), {"resources": Resources()})())
         with pytest.raises(kube.KubeForbidden):
             client.list("v1", "Pod")
+
+    def test_a_list_is_bounded_by_the_call_deadline(self, monkeypatch):
+        from mcp_runner import deadline, kube
+
+        seen = {}
+
+        class Resource:
+            def get(self, **kwargs):
+                seen.update(kwargs)
+                return type("Response", (), {"items": []})()
+
+        class Resources:
+            def get(self, **kwargs):
+                return Resource()
+
+        client = kube.Kube()
+        monkeypatch.setattr(client, "_dynamic", lambda: type("D", (), {"resources": Resources()})())
+        deadline.start(5)
+        try:
+            client.list("v1", "Pod")
+        finally:
+            deadline.clear()
+        assert 0 < seen["_request_timeout"] <= 5
 
     def test_any_other_failure_still_degrades_to_empty(self, monkeypatch):
         """An absent CRD is normal here and must stay a quiet empty list."""

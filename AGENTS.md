@@ -83,9 +83,15 @@ Server-specific logic stays in the server.
   so `/healthz` was answered only after the call finished: probes timed out for a
   report's whole duration, which dropped the pod out of its Service (callers hung
   until their own deadline, the `context deadline exceeded` they report) and past
-  the liveness threshold killed the call in flight. `server.py` dispatches
-  through one worker thread — one, not a pool, because the tools share the
-  snapshot directory and the serialization is what they assume.
+  the liveness threshold killed the call in flight. `server.py` keeps protocol
+  methods on the loop and dispatches `tools/call` through a small worker pool;
+  `homelab_facts` opts into `MCP_TOOL_DEADLINE_SECONDS` (60) because its fan-out
+  is the long leg, while servers with long-by-design tools keep their own
+  bounds. More than one worker is safe because each diff-based tool owns its
+  snapshot key (`alerts`, `argocd_drift`, `volume_fill`) and `Snapshots.save` is
+  tempfile + `os.replace`, so concurrent tools are last-write-wins per key rather
+  than corruption. The Kubernetes kind fan-out uses its own bounded pool; do not
+  make it serial again.
 
 ## No data, ever
 

@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from . import config
+from . import config, deadline
 
 logger = logging.getLogger(__name__)
 
@@ -101,13 +101,16 @@ class Loki:
             "limit": str(limit),
             "direction": "backward",
         }
+        timeout = deadline.timeout(self.timeout)
         try:
             response = httpx.get(
-                f"{self.url}/loki/api/v1/query_range", params=params, timeout=self.timeout
+                f"{self.url}/loki/api/v1/query_range", params=params, timeout=timeout
             )
             response.raise_for_status()
             payload = response.json()
         except (httpx.HTTPError, ValueError) as exc:
+            if deadline.expired():
+                raise deadline.DeadlineExceeded(deadline.message()) from exc
             raise LokiError(f"query_range failed: {exc}") from exc
         if payload.get("status") != "success":
             raise LokiError(f"query_range returned status={payload.get('status')!r}")

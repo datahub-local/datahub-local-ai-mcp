@@ -52,6 +52,16 @@ def prometheus_url() -> str:
     return require_url("PROMETHEUS_URL", "Prometheus")
 
 
+def tool_deadline() -> float:
+    """The server-side per-call deadline, below the bridge's timeout.
+
+    A bridge that gives up does not stop the work behind it, so the server needs
+    its own bound. Zero disables it for a server whose tools are long by design
+    (`opencode` waits on a turn, `utils` streams a fetch).
+    """
+    return float(env("MCP_TOOL_DEADLINE_SECONDS", "60"))
+
+
 def prometheus_timeout() -> float:
     return float(env("PROMETHEUS_TIMEOUT_SECONDS", "20"))
 
