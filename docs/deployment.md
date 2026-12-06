@@ -69,7 +69,7 @@ servers this repository owns; the personas that mount them state the same value 
 | `firecrawl` | Firecrawl API default | 60 | 300 | readiness `/health` 5s; liveness `/health` 15s |
 | `n8n` | none | not catalogued | 60 | readiness `/health` 10s; liveness `/health` 15s |
 | `opencode` | 20 per HTTP call; 300 per `run_task` wait | 600 | 900 | readiness `/healthz` 10s; liveness `/healthz` 30s |
-| `homelab-facts` | 60 per call; Kubernetes lists via a bounded pool; Prometheus 20, Loki 20, Garage 10 | 90 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
+| `homelab-facts` | 60 per call; Kubernetes lists via a bounded pool; Prometheus 20, Loki 20, Garage 10 | 70 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
 | `semantic` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `semantic-finance` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `utils` | fetch 120 | 130 | not registered | as `homelab-facts` |
@@ -85,11 +85,13 @@ measured 64.9s. 90s covered that p-max with 29.8s of headroom.
 
 Those measurements are from before the executor and fan-out changed. The server
 now answers `initialize`, `ping` and `tools/list` on the event loop, runs
-`tools/call` on a small pool, issues the thirteen lists through a bounded pool,
-and stops any call at `MCP_TOOL_DEADLINE_SECONDS` (60) rather than waiting on the
-slowest list. The 90 stays until a live rerun measures the new p-max; the server
-deadline is the bound an abandoned call actually hits, so 90 is no longer what a
-worker is exposed to.
+`tools/call` on a small pool, issues the thirteen lists concurrently, and stops
+any call at `MCP_TOOL_DEADLINE_SECONDS` (60). The live rerun on 2026-12-06
+measured `find_object` p50 17.8s / max 20.3s, `logs` 19.8 / 23.7, `why_failed`
+22.4 / 24.5, and `ping` 33ms while a tool was in flight. The p-max is 24.5s, so
+the bridge is 70: 45s above the p-max and 10s above the 60s server deadline. The
+pod's memory limit is 512Mi rather than 256Mi: the full 13-list fan-out reached
+187Mi and was OOMKilled at 256Mi on 2026-12-06.
 
 `controller default` is the Sympozium controller's probe on a managed stdio
 `MCPServer`, read from the live Deployments on 2026-11-11: liveness `/healthz`
