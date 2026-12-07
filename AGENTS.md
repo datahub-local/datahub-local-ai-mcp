@@ -90,8 +90,9 @@ Server-specific logic stays in the server.
   bounds. More than one worker is safe because each diff-based tool owns its
   snapshot key (`alerts`, `argocd_drift`, `volume_fill`) and `Snapshots.save` is
   tempfile + `os.replace`, so concurrent tools are last-write-wins per key rather
-  than corruption. The Kubernetes kind fan-out uses its own bounded pool; do not
-  make it serial again.
+  than corruption. The Kubernetes kind fan-out runs two lists at a time per
+  call: a full list is large, and 13 in flight OOMKilled the 256Mi pod. Do not
+  raise that without raising the limit and re-measuring.
 
 ## No data, ever
 

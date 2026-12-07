@@ -179,19 +179,32 @@ class TestTwoSearchesAtOnce:
     def test_two_simultaneous_searches_overlap(self, monkeypatch):
         """Two agents asking at once must not serialize behind each other.
 
-        Both searches need all 26 list calls in flight for the barrier to pass;
-        a pool smaller than two full fan-outs would deadlock here.
+        The first wave must have two lists from each search in flight at once;
+        a single worker, or one worker per search, never reaches the gate.
         """
         import threading
 
         from homelab_facts import settings
         from homelab_facts.tools import lookup
 
-        barrier = threading.Barrier(2 * len(lookup._KINDS), timeout=5)
+        lock = threading.Lock()
+        clients = []
+        overlap = threading.Event()
 
         class Kube:
+            def __init__(self):
+                self.started = 0
+                with lock:
+                    clients.append(self)
+
             def list(self, api_version, kind, **kwargs):
-                barrier.wait()
+                with lock:
+                    self.started += 1
+                    if len(clients) >= 2 and all(
+                        client.started >= lookup._FANOUT_WORKERS for client in clients
+                    ):
+                        overlap.set()
+                overlap.wait(timeout=5)
                 return []
 
         monkeypatch.setattr(settings, "kube", lambda: Kube())
@@ -206,6 +219,7 @@ class TestTwoSearchesAtOnce:
         for thread in threads:
             thread.join(timeout=10)
 
+        assert overlap.is_set(), "the two searches never had lists in flight together"
         assert not [thread for thread in threads if thread.is_alive()]
         assert len(results) == 2
 
@@ -235,7 +249,7 @@ class TestTheFanOutIsConcurrent:
 
         kinds = (("v1", "A"), ("v1", "B"), ("v1", "C"), ("v1", "D"))
         lookup.resolve(Kube(), "nothing", kinds)
-        assert peak > 1
+        assert 1 < peak <= lookup._FANOUT_WORKERS
 
     def test_the_fan_out_inherits_the_call_deadline(self):
         # The deadline is a contextvar; a pool that drops it would let these
@@ -258,6 +272,70 @@ class TestTheFanOutIsConcurrent:
                 lookup.resolve(Kube(), "nothing", (("v1", "A"), ("v1", "B")))
         finally:
             deadline.clear()
+
+    def test_errors_are_returned_in_kind_order_not_completion_order(self):
+        import threading
+
+        from homelab_facts.tools import lookup
+
+        from mcp_runner import kube
+
+        b_done = threading.Event()
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                if kind == "A":
+                    assert b_done.wait(timeout=2)
+                    raise kube.KubeError("a failed")
+                b_done.set()
+                raise kube.KubeError("b failed")
+
+        _, unreadable, errors = lookup.resolve(
+            Kube(), "x", (("v1", "A"), ("v1", "B"))
+        )
+        assert errors == ["A: ERROR - a failed", "B: ERROR - b failed"]
+        assert not unreadable
+
+    def test_no_kinds_is_an_empty_result_not_an_executor_error(self):
+        from homelab_facts.tools import lookup
+
+        assert lookup.resolve(object(), "x", ()) == ([], [], [])
+
+    def test_a_later_kind_is_processed_while_an_early_kind_is_slow(self, monkeypatch):
+        """A completed list must not stay in a future behind a slow first kind."""
+        import threading
+
+        from homelab_facts.tools import lookup
+
+        processed = threading.Event()
+
+        class Kube:
+            def list(self, api_version, kind, **kwargs):
+                if kind == "Service" and not processed.wait(timeout=5):
+                    raise AssertionError("later kinds were held behind the slow kind")
+                return [
+                    {
+                        "metadata": {
+                            "name": f"{kind.lower()}-1",
+                            "namespace": "n",
+                            "creationTimestamp": "",
+                        }
+                    }
+                ]
+
+        original = lookup._matches
+
+        def matches(name, namespace, term, tokens):
+            how = original(name, namespace, term, tokens)
+            if name.startswith("pod-"):
+                processed.set()
+            return how
+
+        monkeypatch.setattr(lookup, "_matches", matches)
+        kinds = (("v1", "Service"), ("v1", "Pod"))
+        found, unreadable, errors = lookup.resolve(Kube(), "pod", kinds)
+        assert [match.kind for match in found] == ["Pod"]
+        assert not unreadable and not errors
 
     def test_a_concurrent_fan_out_returns_the_same_order(self):
         import threading

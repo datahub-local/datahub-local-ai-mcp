@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import contextvars
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from mcp_runner import deadline, kube, render
@@ -56,10 +56,11 @@ _KINDS: tuple[tuple[str, str], ...] = (
     ("v1", "Pod"),
 )
 
-# A shared cap, not one pool per call: the 13 lists are independent reads, but
-# the API server should not see every caller's fan-out at once. Two full
-# fan-outs must overlap, or two agents asking at once take twice as long as one.
-_LIST_EXECUTOR = ThreadPoolExecutor(max_workers=2 * len(_KINDS), thread_name_prefix="kube-list")
+# Two requests in flight per call; a completed result waits only until the
+# matcher takes it. A full list of Pods, Jobs or Services is large enough that 13
+# in flight OOMKilled the 256Mi pod (2026-12-06); two per call still lets two
+# searches overlap.
+_FANOUT_WORKERS = 2
 
 
 def _tokens(term: str) -> list[str]:
@@ -183,48 +184,63 @@ def resolve(
     separately because a kind this server may not list is a blind spot, never an
     absence.
     """
+    if not kinds:
+        return [], [], []
     tokens = _tokens(term)
     matches: list[Match] = []
     unreadable: list[str] = []
     errors: list[str] = []
+    order = {kind: index for index, (_, kind) in enumerate(kinds)}
 
     # The deadline is a contextvar, and a ThreadPoolExecutor does not copy it, so
     # each list runs under a copy of this call's context or it would never see
-    # the deadline and the worker could outlive it.
+    # the deadline and the worker could outlive it. Results are consumed as they
+    # finish: a completed future holds its whole list, and collecting them in
+    # kind order would keep all thirteen lists alive behind one slow first kind.
     context = contextvars.copy_context()
-    futures = [
-        _LIST_EXECUTOR.submit(context.copy().run, _list_kind, client, api_version, kind)
-        for api_version, kind in kinds
-    ]
-    for (api_version, kind), future in zip(kinds, futures):
-        objects, forbidden, error = future.result()
-        if forbidden:
-            unreadable.append(kind)
-            continue
-        if error:
-            errors.append(error)
-            continue
-        for obj in objects:
-            metadata = obj.get("metadata") or {}
-            name = metadata.get("name") or ""
-            namespace = metadata.get("namespace") or "-"
-            how = _matches(name, namespace, term, tokens)
-            if how:
-                matches.append(
-                    Match(
-                        api_version=api_version,
-                        kind=kind,
-                        namespace=namespace,
-                        name=name,
-                        how=how,
-                        created=metadata.get("creationTimestamp") or "",
-                        obj=obj,
+    workers = min(_FANOUT_WORKERS, len(kinds))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kube-list") as pool:
+        futures = {
+            pool.submit(context.copy().run, _list_kind, client, api_version, kind): (
+                api_version,
+                kind,
+            )
+            for api_version, kind in kinds
+        }
+        for future in as_completed(futures):
+            api_version, kind = futures.pop(future)
+            objects, forbidden, error = future.result()
+            if forbidden:
+                unreadable.append(kind)
+                continue
+            if error:
+                errors.append(error)
+                continue
+            for obj in objects:
+                metadata = obj.get("metadata") or {}
+                name = metadata.get("name") or ""
+                namespace = metadata.get("namespace") or "-"
+                how = _matches(name, namespace, term, tokens)
+                if how:
+                    matches.append(
+                        Match(
+                            api_version=api_version,
+                            kind=kind,
+                            namespace=namespace,
+                            name=name,
+                            how=how,
+                            created=metadata.get("creationTimestamp") or "",
+                            obj=obj,
+                        )
                     )
-                )
+
+    # The completion order is not the kind order; restore it so a report reads
+    # the same on every run.
+    unreadable.sort(key=order.get)
+    errors.sort(key=lambda item: order.get(item.split(":", 1)[0], len(order)))
 
     # Two stable passes rather than one inverted key: newest first, then by how
     # strongly the name matched and how close to an owner the kind is.
-    order = {kind: index for index, (_, kind) in enumerate(kinds)}
     matches.sort(key=lambda match: match.created, reverse=True)
     matches.sort(key=lambda match: (_RANK[match.how], order[match.kind]))
     return matches, unreadable, errors
