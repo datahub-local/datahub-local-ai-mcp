@@ -69,7 +69,7 @@ servers this repository owns; the personas that mount them state the same value 
 | `firecrawl` | Firecrawl API default | 60 | 300 | readiness `/health` 5s; liveness `/health` 15s |
 | `n8n` | none | not catalogued | 60 | readiness `/health` 10s; liveness `/health` 15s |
 | `opencode` | 20 per HTTP call; 300 per `run_task` wait | 600 | 900 | readiness `/healthz` 10s; liveness `/healthz` 30s |
-| `homelab-facts` | 60 per call; Kubernetes lists fan out concurrently; Prometheus 20, Loki 20, Garage 10 | 70 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
+| `homelab-facts` | 60 per call; Kubernetes lists two at a time on a two-worker pool; Prometheus 20, Loki 20, Garage 10 | 70 | not registered | liveness `/healthz` 30s, 10s timeout, 6 failures; readiness 10s |
 | `semantic` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `semantic-finance` | Trino 30 | 60 | not registered | as `homelab-facts` |
 | `utils` | fetch 120 | 130 | not registered | as `homelab-facts` |
@@ -85,19 +85,18 @@ measured 64.9s. 90s covered that p-max with 29.8s of headroom.
 
 Those measurements are from before the executor and fan-out changed. The server
 now answers `initialize`, `ping` and `tools/list` on the event loop, runs
-`tools/call` on a small pool, issues the thirteen lists on a bounded pool, and
-stops any call at `MCP_TOOL_DEADLINE_SECONDS` (60). The live rerun on 2026-12-06,
-on the 13-list image with the 512Mi limit, measured `find_object` p50 17.8s / max
-20.3s, `logs` 19.8 / 23.7, `why_failed` 22.4 / 24.5, and `ping` 33ms while a tool
-was in flight. The p-max is 24.5s, so the bridge is 70: 45.5s above the p-max and
-10s above the 60s server deadline. The pod's memory limit is 512Mi rather than
-256Mi: the full 13-list fan-out climbed past 256Mi (last sample 187Mi) and was
-OOMKilled on 2026-12-06.
+`tools/call` on a two-worker pool, issues the thirteen lists two at a time, and
+stops any call at `MCP_TOOL_DEADLINE_SECONDS` (60). The live rerun on 2026-12-07,
+on the capped image with the 512Mi limit, measured `find_object` p50 24.6s / max
+27.7s (n=10), `logs` 24.6 / 37.5 (n=6), `why_failed` 25.9 / 35.5 (n=6), and
+`ping` 53ms while a tool was in flight. The p-max is 37.5s, so the bridge is 70:
+32.5s above the p-max and 22.5s above the 60s server deadline. Memory was 177Mi
+after 28 calls, no restart.
 
-This branch is the lower-memory alternative, not a replacement for that measured
-image: it issues the same thirteen lists two at a time on a two-worker tool pool,
-so the process holds about four full lists instead of thirteen. It has not been
-measured live.
+The earlier 13-list image measured `find_object` 17.8 / 20.3, `logs` 19.8 / 23.7,
+`why_failed` 22.4 / 24.5, but it held thirteen full lists; the 512Mi limit was its
+headroom. The two-at-a-time cap is the deployed lower-memory choice: it gives up
+some speed for a 177Mi high-water instead of 260Mi.
 
 `controller default` is the Sympozium controller's probe on a managed stdio
 `MCPServer`, read from the live Deployments on 2026-11-11: liveness `/healthz`
