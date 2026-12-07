@@ -90,12 +90,12 @@ stops any call at `MCP_TOOL_DEADLINE_SECONDS` (60). The live rerun on 2026-12-07
 on the capped image with the 512Mi limit, measured `find_object` p50 24.6s / max
 27.7s (n=10), `logs` 24.6 / 37.5 (n=6), `why_failed` 25.9 / 35.5 (n=6), and
 `ping` 53ms while a tool was in flight. The p-max is 37.5s, so the bridge is 70:
-32.5s above the p-max and 22.5s above the 60s server deadline. Memory was 177Mi
+32.5s above the p-max and 10s above the 60s server deadline. Memory was 177Mi
 after 28 calls, no restart.
 
 The earlier 13-list image measured `find_object` 17.8 / 20.3, `logs` 19.8 / 23.7,
-`why_failed` 22.4 / 24.5, but it held thirteen full lists; the 512Mi limit was its
-headroom. The two-at-a-time cap is the deployed lower-memory choice: it gives up
+`why_failed` 22.4 / 24.5, but it held thirteen full lists; the 512Mi limit was
+sized for it. The two-at-a-time cap is the deployed lower-memory choice: it gives up
 some speed for a 177Mi high-water instead of 260Mi.
 
 `controller default` is the Sympozium controller's probe on a managed stdio
